@@ -11,6 +11,7 @@ import {
   formatDuration,
   formatRunReason,
   formatTime,
+  isCancelPending,
   mapStatusToPill,
   operationLabel,
   type RunResponse,
@@ -42,6 +43,7 @@ const fullLogOpen = ref(false)
 
 const isStopping = computed(() => props.run?.status === 'cancelling')
 const isUnknown = computed(() => props.run?.status === 'unknown')
+const cancelPending = computed(() => isCancelPending(props.run?.status, props.run?.reason_code))
 const isActive = computed(
   () =>
     props.run?.status === 'queued' ||
@@ -120,7 +122,7 @@ function confirmCancel() {
     <h2 class="sec-title">本次运行</h2>
     <div class="run-card-header">
       <div class="run-card-status">
-        <StatusPill :state="mapStatusToPill(true, run.status)" />
+        <StatusPill :state="mapStatusToPill(true, run.status, run.reason_code)" />
         <span v-if="commandName" class="run-command" data-testid="run-command-name">{{
           commandName
         }}</span>
@@ -151,9 +153,24 @@ function confirmCancel() {
       </div>
     </div>
 
+    <Banner
+      v-if="cancelPending"
+      kind="info"
+      class="run-reason-banner"
+      data-testid="cancel-pending-banner"
+    >
+      已请求 ADO 取消，等待构建停止，通常几分钟内完成。停止不会回滚已部署内容。
+      <p v-if="run.recovery_state === 'manual_required'">
+        已超过 30 分钟自动核对窗口，请到 ADO 确认后点「立即核对」。
+      </p>
+      <template v-if="$slots['cancel-pending-actions']" #actions>
+        <slot name="cancel-pending-actions" />
+      </template>
+    </Banner>
+
     <!-- 失败/核实/取消原因提示（纯文本，来源于服务的 reason_code 与 summary） -->
     <Banner
-      v-if="runReasonText"
+      v-else-if="runReasonText"
       :kind="run.status === 'failed' ? 'error' : 'warn'"
       class="run-reason-banner"
       data-testid="run-reason-banner"
@@ -164,6 +181,7 @@ function confirmCancel() {
     <StepList
       :steps="steps"
       :run-status="run.status"
+      :reason-code="run.reason_code"
       :targets="run.task_snapshot?.targets"
       :effects="run.effects"
       :summary="run.summary"

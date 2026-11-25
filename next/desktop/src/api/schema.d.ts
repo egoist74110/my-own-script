@@ -2839,11 +2839,15 @@ export interface components {
         BypassStatus: {
             /** Errors */
             errors?: string[];
+            /** Gateway */
+            gateway?: string | null;
             /**
              * Installed
              * @default false
              */
             installed: boolean;
+            /** Interface */
+            interface?: string | null;
             /** Last Sweep At */
             last_sweep_at?: number | null;
             /** Limitations */
@@ -4109,6 +4113,8 @@ export interface components {
              * @enum {string}
              */
             operation: "sync_build_release" | "deploy_only" | "rollback";
+            /** Reason Code */
+            reason_code?: string | null;
             /** Run Id */
             run_id: string;
             /**
@@ -5010,7 +5016,10 @@ export interface components {
             origin?: components["schemas"]["OriginView"];
             /** Phase */
             phase: string;
-            /** Reason Code */
+            /**
+             * Reason Code
+             * @description cancel_pending 表示已向 ADO 请求取消，构建仍在停止中。
+             */
             reason_code: string | null;
             /**
              * Recovery State
@@ -5392,7 +5401,10 @@ export interface components {
         StatePayload: {
             /** Finished At */
             finished_at?: string | null;
-            /** Reason Code */
+            /**
+             * Reason Code
+             * @description cancel_pending 表示已向 ADO 请求取消，构建仍在停止中。
+             */
             reason_code?: string | null;
             /** Recovery State */
             recovery_state?: ("none" | "pending" | "reconciled" | "manual_required") | null;

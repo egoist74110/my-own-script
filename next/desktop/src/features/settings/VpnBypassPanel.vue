@@ -91,6 +91,11 @@ function onKind(a: Parameters<typeof bp.setAppKind>[0], e: Event) {
 function onPath(a: Parameters<typeof bp.setAppPath>[0], e: Event) {
   bp.setAppPath(a, (e.target as HTMLInputElement).value)
 }
+function onAutoGateway() {
+  if (!editable.value) return
+  bp.draft.value.gateway = null
+  bp.draft.value.interface = null
+}
 </script>
 
 <template>
@@ -142,6 +147,13 @@ function onPath(a: Parameters<typeof bp.setAppPath>[0], e: Event) {
         <Tag :tone="bp.status.value.synced ? 'ok' : 'warn'" data-testid="bp-synced-tag">{{
           bp.status.value.synced ? '配置已同步' : '配置未同步'
         }}</Tag>
+        <span
+          v-if="bp.status.value.gateway && bp.status.value.interface"
+          class="form-desc"
+          data-testid="bp-active-egress"
+        >
+          当前出口：{{ bp.status.value.gateway }} / {{ bp.status.value.interface }}
+        </span>
         <span class="form-desc" data-testid="bp-last-sweep">最近扫描：{{ lastSweep }}</span>
       </div>
       <div data-testid="bp-status-message">{{ bp.status.value.message }}</div>
@@ -228,23 +240,23 @@ function onPath(a: Parameters<typeof bp.setAppPath>[0], e: Event) {
           />
         </div>
         <div class="bp-field">
-          <label class="form-label" for="bp-gateway">物理网关（IPv4）</label>
+          <label class="form-label" for="bp-gateway">物理网关（IPv4，可留空）</label>
           <input
             id="bp-gateway"
             v-model="gatewayModel"
             class="num-input"
-            placeholder="例如 192.168.1.1"
+            placeholder="留空自动探测（如 192.168.1.1）"
             :disabled="!editable"
             data-testid="bp-gateway-input"
           />
         </div>
         <div class="bp-field">
-          <label class="form-label" for="bp-interface">物理网卡</label>
+          <label class="form-label" for="bp-interface">物理网卡（可留空）</label>
           <input
             id="bp-interface"
             v-model="interfaceModel"
             class="num-input"
-            placeholder="例如 en0"
+            placeholder="留空自动探测（如 en0）"
             :disabled="!editable"
             data-testid="bp-interface-input"
           />
@@ -276,9 +288,20 @@ function onPath(a: Parameters<typeof bp.setAppPath>[0], e: Event) {
           />
         </div>
       </div>
-      <p class="form-desc">
-        网关和网卡都需填写；只打开开关不会补全配置，也不会立即修改路由。预览时会校验物理网卡与直连网关，校验失败则停止操作。
-      </p>
+      <div class="bp-row">
+        <p class="form-desc">
+          物理网关与网卡留空时将自动探测当前活跃物理口，切换网络后自动迁移路由；也可手动固定。
+        </p>
+        <Button
+          v-if="bp.draft.value.gateway || bp.draft.value.interface"
+          variant="default"
+          :disabled="!editable"
+          data-testid="bp-auto-gateway-btn"
+          @click="onAutoGateway"
+        >
+          切换为自动探测
+        </Button>
+      </div>
 
       <!-- 应用规则 -->
       <div class="bp-section-head">
@@ -294,8 +317,9 @@ function onPath(a: Parameters<typeof bp.setAppPath>[0], e: Event) {
         </Button>
       </div>
       <p class="form-desc">
-        优先填写<b>可执行文件的精确绝对路径</b>（辅助子进程以此匹配）。选择「.app 包」时只匹配其
-        Contents/MacOS 里的真实可执行文件，不匹配命令行文本或其他子进程。
+        选择「.app 包」会自动匹配其
+        <b>Contents/</b> 下的主程序与辅助子进程（如 Helper /
+        Service）；仅需匹配单个进程时选「可执行文件」。
       </p>
       <div v-if="bp.draft.value.apps.length === 0" class="form-desc" data-testid="bp-apps-empty">
         暂无应用规则。

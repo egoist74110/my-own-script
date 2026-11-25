@@ -1485,10 +1485,32 @@
             "title": "Errors",
             "type": "array"
           },
+          "gateway": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gateway"
+          },
           "installed": {
             "default": false,
             "title": "Installed",
             "type": "boolean"
+          },
+          "interface": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interface"
           },
           "last_sweep_at": {
             "anyOf": [
@@ -5370,6 +5392,17 @@
             "title": "Operation",
             "type": "string"
           },
+          "reason_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason Code"
+          },
           "run_id": {
             "title": "Run Id",
             "type": "string"
@@ -8123,6 +8156,7 @@
                 "type": "null"
               }
             ],
+            "description": "cancel_pending 表示已向 ADO 请求取消，构建仍在停止中。",
             "title": "Reason Code"
           },
           "recovery_state": {
@@ -9117,6 +9151,7 @@
                 "type": "null"
               }
             ],
+            "description": "cancel_pending 表示已向 ADO 请求取消，构建仍在停止中。",
             "title": "Reason Code"
           },
           "recovery_state": {

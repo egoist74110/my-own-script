@@ -218,15 +218,36 @@ class ManagedBypass:
                 raise ValueError("invalid heartbeat")
             status.last_sweep_at = heartbeat
             fresh = 0 <= time.time() - heartbeat <= max(30, config["interval_s"] * 3)
-            status.synced = value["config_hash"] == runtime.config_hash(config)
+            config_synced = value["config_hash"] == runtime.config_hash(config)
+            expected_helper = runtime.helper_hash(Path(runtime.__file__).read_text())
+            helper_synced = value.get("helper_hash") == expected_helper
+            status.synced = config_synced and helper_synced
             # A stopped service with saved enabled=True is never reported synced.
             if config["enabled"] and not status.running:
                 status.synced = False
             errors = value["errors"]
             if not isinstance(errors, list) or not all(isinstance(e, str) for e in errors):
                 raise ValueError("invalid errors")
-            status.errors = errors[:32]
+            status.errors = list(errors[:32])
+            if config["enabled"] and status.running and not helper_synced and status.errors:
+                status.errors.append("后台助手有新版本，请点击「应用已保存配置」同步新版助手。")
             routes = runtime.route_table()
+            resolved_expected = None
+            if config["enabled"]:
+                if config["gateway"] and config["interface"]:
+                    resolved_expected = {
+                        "gateway": config["gateway"],
+                        "interface": config["interface"],
+                    }
+                else:
+                    try:
+                        gw, iface = runtime.physical_gateway(config, routes)
+                        resolved_expected = {"gateway": gw, "interface": iface}
+                    except runtime.RECOVERABLE:
+                        resolved_expected = None
+            if resolved_expected:
+                status.gateway = resolved_expected["gateway"]
+                status.interface = resolved_expected["interface"]
             rows = {row["target"]: row for row in value["targets"]}
             for net in config["targets"] if config["enabled"] else []:
                 rows.setdefault(net, {"target": net, "owned": False})
@@ -235,12 +256,15 @@ class ManagedBypass:
                     raise ValueError("invalid reported target")
                 actual = routes.get(net)
                 owned = reported["owned"] is True
-                expected = {"gateway": config["gateway"], "interface": config["interface"]}
                 # For disabled snapshots use the journal tuple solely to verify
                 # residual ownership, never to operate on a route.
-                if not config["enabled"]:
-                    expected = reported
-                verified = owned and runtime.matches(actual, expected) and "U" in actual["flags"]
+                expected = resolved_expected if config["enabled"] else reported
+                verified = bool(
+                    owned
+                    and expected is not None
+                    and runtime.matches(actual, expected)
+                    and "U" in actual["flags"]
+                )
                 status.targets.append(
                     BypassTargetStatus(
                         **{
@@ -270,7 +294,12 @@ class ManagedBypass:
                     "后台心跳已过期或进程未完成首次修复，尚未确认生效。",
                 )
             elif not status.synced:
-                status.state, status.message = "pending", "配置已保存，但后台快照尚未同步。"
+                status.state, status.message = (
+                    "pending",
+                    "配置已保存，但后台快照尚未同步。"
+                    if not config_synced
+                    else "后台助手版本待更新，请点击「应用已保存配置」同步新版助手。",
+                )
             elif not config["enabled"] or value.get("enabled") is not True:
                 status.synced = False
                 status.state, status.message = "pending", "后台启停状态与配置不同，尚未确认生效。"

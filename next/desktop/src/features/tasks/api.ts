@@ -181,7 +181,15 @@ export function errorText(err: unknown): string {
   return '发生未知错误'
 }
 
-export function mapStatusToPill(taskEnabled: boolean, runStatus?: RunStatus | null): PillState {
+export function isCancelPending(status?: RunStatus | null, reasonCode?: string | null): boolean {
+  return status === 'unknown' && reasonCode === 'cancel_pending'
+}
+
+export function mapStatusToPill(
+  taskEnabled: boolean,
+  runStatus?: RunStatus | null,
+  reasonCode?: string | null,
+): PillState {
   if (!taskEnabled) return 'disabled'
   if (!runStatus) return 'queued'
   switch (runStatus) {
@@ -198,7 +206,7 @@ export function mapStatusToPill(taskEnabled: boolean, runStatus?: RunStatus | nu
     case 'cancelled':
       return 'cancelled'
     case 'unknown':
-      return 'verify'
+      return isCancelPending(runStatus, reasonCode) ? 'stopping' : 'verify'
     default:
       return 'queued'
   }
@@ -315,13 +323,24 @@ export function resolveConfigPillState(
   cfg: Pick<ReleaseView, 'commands'>,
   isSelected: boolean,
   liveStatus: RunStatus | null,
+  liveReason?: string | null,
 ): PillState | null {
   const active = configActiveCommand(cfg)
-  const last = configLastRun(cfg)
-  const fallback: RunStatus | null = active ? 'running' : (last?.status ?? null)
-  const status = isSelected ? (liveStatus ?? fallback) : fallback
-  if (!status) return null
-  return mapStatusToPill(true, status)
+  if (isSelected && liveStatus) return mapStatusToPill(true, liveStatus, liveReason)
+  return active ? commandPillState(active) : summaryPillState(configLastRun(cfg))
+}
+
+function summaryPillState(run: LastRunSummary | null): PillState | null {
+  return run ? mapStatusToPill(true, run.status, run.reason_code) : null
+}
+
+export function commandPillState(command: CommandView): PillState | null {
+  const last = command.last_run
+  const state = summaryPillState(last)
+  if (command.active_run_id && (last?.run_id !== command.active_run_id || state !== 'stopping')) {
+    return 'running'
+  }
+  return state
 }
 
 /** 命令选中的目标名（按命令里的顺序）；找不到的目标跳过。 */

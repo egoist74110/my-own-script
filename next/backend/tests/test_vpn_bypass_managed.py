@@ -328,7 +328,10 @@ def test_installer_stops_before_writes_and_reconcile_preserves_journal(
 def observation(cfg):
     return {
         "config_hash": daemon.config_hash(cfg),
+        "helper_hash": daemon.helper_hash(),
         "enabled": cfg["enabled"],
+        "gateway": cfg["gateway"],
+        "interface": cfg["interface"],
         "last_sweep_at": time.time(),
         "pid": 123,
         "events": [],
@@ -351,6 +354,7 @@ def observation(cfg):
         ("healthy", "active"),
         ("stale", "pending"),
         ("mismatch", "pending"),
+        ("helper_mismatch", "pending"),
         ("pid_mismatch", "pending"),
         ("zero", "degraded"),
         ("foreign", "degraded"),
@@ -372,6 +376,8 @@ def test_status_requires_fresh_matching_job_and_actual_owned_routes(monkeypatch,
         value["last_sweep_at"] -= 1000
     if case == "mismatch":
         value["config_hash"] = "old"
+    if case == "helper_mismatch":
+        value.pop("helper_hash")
     if case == "pid_mismatch":
         value["pid"] = 99
     if case == "zero":
@@ -397,8 +403,26 @@ def test_status_requires_fresh_matching_job_and_actual_owned_routes(monkeypatch,
     assert result.state == state
     if case in {"foreign", "missing", "unowned"}:
         assert not result.targets[0].verified
-    if case in {"mismatch", "stopped"}:
+    if case in {"mismatch", "helper_mismatch", "stopped"}:
         assert not result.synced
+
+
+def test_auto_gateway_status_verifies_against_live_physical_gateway(monkeypatch):
+    cfg = config(gateway=None, interface=None)
+    value = observation(cfg)
+    value["targets"][0]["gateway"] = "192.168.3.1"
+    value["targets"][0]["interface"] = "en1"
+    table = {"1.2.3.4/32": {"gateway": "192.168.3.1", "interface": "en1", "flags": "UGHS"}}
+    managed = privileged.ManagedBypass()
+    monkeypatch.setattr(managed, "installed", lambda: True)
+    monkeypatch.setattr(managed, "read_public_status", lambda: value)
+    monkeypatch.setattr(managed, "job_pid", lambda: 123)
+    monkeypatch.setattr(daemon, "route_table", lambda: table)
+    monkeypatch.setattr(daemon, "physical_gateway", lambda *a: ("192.168.3.1", "en1"))
+    result = managed.status(cfg)
+    assert result.state == "active"
+    assert result.gateway == "192.168.3.1" and result.interface == "en1"
+    assert result.targets[0].verified
 
 
 def test_disabled_snapshot_does_not_look_synced_when_saved_setting_enabled(monkeypatch):

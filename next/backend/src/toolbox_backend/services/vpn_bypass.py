@@ -185,10 +185,13 @@ class VpnBypassService:
         config = (await self.store.read()).vpn_bypass.model_dump()
         errors = []
         targets = []
+        gateway, interface = config["gateway"], config["interface"]
         if not config["enabled"]:
             errors.append("已保存的配置尚未启用；已安装助手使用独立快照，其状态可能不同。")
-        elif not config["gateway"] or not config["interface"]:
-            errors.append("已保存的配置缺少物理网关或网卡；请补全后保存，再预览。")
+        elif gateway and not interface:
+            errors.append(
+                "已保存的配置指定了物理网关但缺少物理网卡；请补全网卡，或将两者留空以自动探测。"
+            )
         elif not config["targets"] and not any(app["enabled"] for app in config["apps"]):
             errors.append("尚未配置分流目标；请添加并启用应用规则，或填写目标地址后保存。")
         elif sys.platform != "darwin":
@@ -198,18 +201,19 @@ class VpnBypassService:
 
                 def inspect():
                     routes = runtime.route_table()
-                    runtime.physical_gateway(config, routes)
-                    discovered = runtime.discover(config, runtime.command, routes)
-                    return sorted(set(config["targets"]) | set(discovered))
+                    gw, iface = runtime.physical_gateway(config, routes)
+                    probe_cfg = dict(config, gateway=gw, interface=iface)
+                    discovered = runtime.discover(probe_cfg, runtime.command, routes)
+                    return gw, iface, sorted(set(config["targets"]) | set(discovered))
 
-                targets = await asyncio.to_thread(inspect)
+                gateway, interface, targets = await asyncio.to_thread(inspect)
             except OSError, ValueError, RuntimeError, TimeoutError, subprocess.SubprocessError:
                 errors.append("预览失败：请检查物理网关、网卡和应用的精确路径。")
         return BypassSweepResult(
             requires_privilege=apply,
             targets=targets,
-            gateway=config["gateway"],
-            interface=config["interface"],
+            gateway=gateway,
+            interface=interface,
             errors=errors,
             message=(
                 "未修改路由；请运行已检查并安装的 root 助手来执行修复。"

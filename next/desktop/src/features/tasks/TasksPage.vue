@@ -35,6 +35,7 @@ import {
   configLastRun,
   formatRelativeTime,
   formatRepoShort,
+  isCancelPending,
   isRevisionConflict,
   releaseErrorText,
   resolveConfigPillState,
@@ -251,6 +252,7 @@ const {
   steps,
   currentRun,
   status: runStatus,
+  reasonCode: runReasonCode,
   summary: runSummary,
   loading: logsLoading,
   gapWarning,
@@ -278,9 +280,14 @@ async function refreshTasksAndRuns() {
   await qc.invalidateQueries({ queryKey: ['tasks'] })
   await qc.invalidateQueries({ queryKey: ['runs'] })
 }
-watch(runStatus, async (newStatus, oldStatus) => {
+const cancelPending = computed(() => isCancelPending(runStatus.value, runReasonCode.value))
+watch([runStatus, cancelPending], async ([newStatus, pending], [oldStatus, wasPending]) => {
   const isFinal = newStatus === 'succeeded' || newStatus === 'failed' || newStatus === 'cancelled'
-  if (isFinal && ACTIVE_OR_UNVERIFIED.includes(oldStatus)) {
+  if (
+    (isFinal && ACTIVE_OR_UNVERIFIED.includes(oldStatus)) ||
+    newStatus === 'cancelling' ||
+    pending !== wasPending
+  ) {
     await refreshTasksAndRuns()
   }
 })
@@ -647,7 +654,7 @@ function rowDots(c: ReleaseView): DotState[] {
     live &&
     (live.run_id === last?.run_id || live.run_id === activeId)
   ) {
-    return runDots(steps.value, runStatus.value ?? live.status)
+    return runDots(steps.value, runStatus.value ?? live.status, undefined, live.reason_code)
   }
   const targetCount = last?.command.target_ids?.length ?? c.targets?.length ?? 1
   const count = Math.min(7, 1 + 2 * Math.max(1, targetCount))
@@ -840,7 +847,7 @@ function moveCommand(cmd: CommandView, direction: -1 | 1) {
             <TaskListItem
               :name="c.name"
               :when="rowWhen(c)"
-              :pill="resolveConfigPillState(c, c.id === selectedConfigId, runStatus)"
+              :pill="resolveConfigPillState(c, c.id === selectedConfigId, runStatus, runReasonCode)"
               :dots="rowDots(c)"
               :color="repoLineColor(configRepoName(c))"
               :selected="c.id === selectedConfigId"
@@ -1058,7 +1065,12 @@ function moveCommand(cmd: CommandView, direction: -1 | 1) {
             </Banner>
 
             <!-- 需要核实 (Unknown) 告警横幅 -->
-            <div v-if="isUnknown" class="unknown-banner" role="status" data-testid="unknown-banner">
+            <div
+              v-if="isUnknown && !cancelPending"
+              class="unknown-banner"
+              role="status"
+              data-testid="unknown-banner"
+            >
               <AlertTriangle :size="18" class="unknown-icon" aria-hidden="true" />
               <div class="unknown-body">
                 <div class="unknown-title">结果需要核实</div>
@@ -1092,7 +1104,18 @@ function moveCommand(cmd: CommandView, direction: -1 | 1) {
               :command-name="currentCommandName"
               :branch-text="currentRun ? commandBranches[currentRun.task_id] : undefined"
               @cancel="onCancelRun"
-            />
+            >
+              <template v-if="cancelPending" #cancel-pending-actions>
+                <Button
+                  variant="default"
+                  data-testid="reconcile-btn"
+                  :disabled="reconciling"
+                  @click="onReconcile"
+                >
+                  {{ reconciling ? '正在核对…' : '立即核对' }}
+                </Button>
+              </template>
+            </RunCard>
 
             <!-- 运行命令：新建、编辑、删除、排序 -->
             <CommandSection

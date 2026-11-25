@@ -61,14 +61,17 @@ class BypassStatus(BaseModel):
         "not_installed"
     )
     message: str = "尚未安装后台助手；保存配置不代表规则已生效。"
+    gateway: str | None = None
+    interface: str | None = None
     last_sweep_at: float | None = None
     targets: list[BypassTargetStatus] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(
         default_factory=lambda: [
             "规则按目标 IPv4 地址分流，访问同一地址的所有应用都会受到影响。",
-            "只发现已连接的 TCP/UDP 远端地址，不覆盖 IPv6。",
-            "应用辅助进程需单独配置；现有连接可能需要重建，VPN 强制策略仍可能阻止直连。",
+            "只发现已连接 TCP/UDP 的远端地址，未连接 UDP（*.*）与 IPv6 需改填固定目标网段。",
+            ".app 包规则会自动覆盖其 Contents 下的真实子进程；"
+            "现有连接可能需重连，VPN 强制策略仍可能阻止直连。",
         ]
     )
 

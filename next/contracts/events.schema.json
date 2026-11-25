@@ -2352,6 +2352,7 @@
             }
           ],
           "default": null,
+          "description": "cancel_pending 表示已向 ADO 请求取消，构建仍在停止中。",
           "title": "Reason Code"
         },
         "recovery_state": {

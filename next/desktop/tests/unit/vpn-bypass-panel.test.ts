@@ -199,18 +199,36 @@ describe('VpnBypassPanel', () => {
     expect(ctx.calls.some((c) => c.path.endsWith('/activate'))).toBe(false)
   })
 
-  it('前端预检：启用缺网关、相对路径、非法目标时禁止保存且不发请求', async () => {
+  it('前端预检：只填网关缺网卡、相对路径、非法目标时禁止保存且不发请求', async () => {
     const ctx = setup()
     const w = await mountPanel(ctx)
+    await w.find('[data-testid=bp-gateway-input]').setValue('192.168.1.1')
     await w.find('[data-testid=bp-targets-input]').setValue('999.1.1.1')
     await w.find('[data-testid=bp-app-path]').setValue('relative/path')
     await w.find('[data-testid=bp-enabled-switch]').trigger('click')
     const problems = w.find('[data-testid=bp-problems]').text()
-    expect(problems).toContain('启用分流需同时填写网关与网卡')
+    expect(problems).toContain('同时填写物理网卡')
     expect(problems).toContain('合法 IPv4/CIDR')
     expect(problems).toContain('绝对路径')
     expect((w.find('[data-testid=bp-save-btn]').element as HTMLButtonElement).disabled).toBe(true)
     expect(ctx.calls.some((c) => c.method === 'PATCH')).toBe(false)
+  })
+
+  it('网关与网卡留空即可启用并保存（自动探测模式），支持一键切回自动探测', async () => {
+    const ctx = setup(
+      makeView(5, ENABLED, { ...INSTALLED, gateway: '192.168.3.1', interface: 'en1' }),
+    )
+    const w = await mountPanel(ctx)
+    expect(w.find('[data-testid=bp-active-egress]').text()).toContain('192.168.3.1 / en1')
+    await w.find('[data-testid=bp-auto-gateway-btn]').trigger('click')
+    expect(w.find('[data-testid=bp-problems]').exists()).toBe(false)
+    await w.find('[data-testid=bp-save-btn]').trigger('click')
+    await flushPromises()
+    const patch = ctx.calls.find((c) => c.method === 'PATCH')!
+    const body = patch.body as { settings: VpnBypassView['settings'] }
+    expect(body.settings.enabled).toBe(true)
+    expect(body.settings.gateway).toBeNull()
+    expect(body.settings.interface).toBeNull()
   })
 
   it('只提供通用应用规则，不包含写死的应用预设；路径为空时不能保存', async () => {
@@ -254,7 +272,7 @@ describe('VpnBypassPanel', () => {
     await flushPromises()
     expect(w.find('[data-testid=bp-preview-result]').exists()).toBe(true)
     await w.find('[data-testid=bp-enabled-switch]').trigger('click')
-    expect(w.find('[data-testid=bp-problems]').text()).toContain('网关与网卡')
+    expect(w.find('[data-testid=bp-problems]').exists()).toBe(false)
     expect(w.find('[data-testid=bp-preview-dirty-hint]').text()).toContain('先补全配置并保存')
     expect(w.find('[data-testid=bp-preview-result]').exists()).toBe(false)
     expect((w.find('[data-testid=bp-preview-btn]').element as HTMLButtonElement).disabled).toBe(

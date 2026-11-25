@@ -61,9 +61,11 @@ function triggerText(r: RunResponse): string {
           @click="emit('select', r)"
           @keydown.enter="emit('select', r)"
         >
-          <span class="cell-result"><StatusPill :state="mapStatusToPill(true, r.status)" /></span>
+          <span class="cell-result">
+            <StatusPill :state="mapStatusToPill(true, r.status, r.reason_code)" />
+          </span>
           <span class="cell-route">
-            <MiniRoute :dots="runDots(r.steps, r.status)" />
+            <MiniRoute :dots="runDots(r.steps, r.status, undefined, r.reason_code)" />
             <span v-if="commandText(r)" class="cmd" data-testid="run-history-command">{{
               commandText(r)
             }}</span>

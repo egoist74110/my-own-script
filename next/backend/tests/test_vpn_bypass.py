@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import plistlib
 import subprocess
 
@@ -154,12 +155,23 @@ async def test_preview_is_read_only_and_reports_inspection_failures(tmp_path, mo
     assert "预览失败" in (await service.sweep()).errors[0]
     revision = (await store.read()).revision
     await service.update(
-        BypassSettingsWrite(revision=revision, settings=VpnBypassConfig(enabled=True))
+        BypassSettingsWrite(
+            revision=revision, settings=VpnBypassConfig(enabled=True, gateway="192.168.8.1")
+        )
     )
-    assert "缺少物理网关或网卡" in (await service.sweep()).errors[0]
-    await service.update(BypassSettingsWrite(revision=revision + 1, settings=config()))
+    assert "缺少物理网卡" in (await service.sweep()).errors[0]
+    await service.update(
+        BypassSettingsWrite(
+            revision=revision + 1, settings=VpnBypassConfig(enabled=True, targets=["1.2.3.4"])
+        )
+    )
+    monkeypatch.setattr(daemon, "discover", lambda *args, **kwargs: ["2.3.4.5/32"])
+    auto_preview = await service.sweep()
+    assert auto_preview.gateway == "192.168.8.1" and auto_preview.interface == "en0"
+    assert auto_preview.targets == ["1.2.3.4/32", "2.3.4.5/32"]
+    await service.update(BypassSettingsWrite(revision=revision + 2, settings=config()))
     assert "尚未配置分流目标" in (await service.sweep()).errors[0]
-    await service.update(BypassSettingsWrite(revision=revision + 2, settings=VpnBypassConfig()))
+    await service.update(BypassSettingsWrite(revision=revision + 3, settings=VpnBypassConfig()))
     assert "尚未启用" in (await service.sweep()).errors[0]
 
 
@@ -345,30 +357,70 @@ def test_discovery_uses_exact_kernel_path_and_connected_ipv4_only(monkeypatch):
             self.proc_pidpath = pidpath
 
     monkeypatch.setattr(daemon.ctypes, "CDLL", lambda path: Libproc())
+    monkeypatch.setattr(daemon.os.path, "realpath", lambda p: str(p))
     cfg = config(
         apps=[
             {"id": "uu", "name": "UU", "executable_path": "/Applications/UU.app/Contents/MacOS/UU"}
         ]
     )
     calls = []
+    sockets = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs
+tcp4       0      0  10.254.4.34.61983      1.2.3.4.443            ESTABLISHED        95398        75825 1048576 1048576 UU Helper (Ren):11      00102 00000000 0000000001ac6007 00000001 04000900      2      0 000000
+udp4       0      0  10.254.4.34.49390      5.6.7.8.3478                                100          100 1048576 1048576              UU:11      00100 00000000 0000000001ac5ff9 00000001 04000800      1      0 000002
+udp4       0      0  10.254.4.34.49391      *.*                                         100          100 1048576 1048576              UU:11      00100 00000000 0000000001ac5ff8 00000001 04000800      1      0 000002
+tcp4       0      0  127.0.0.1.1234         127.0.0.1.5678         ESTABLISHED            1            1  131072  131072              UU:11      00102 00000000 0000000001ac5ff7 00000001 04000900      2      0 000000
+tcp4       0      0  10.254.4.34.61984      9.9.9.9.443            ESTABLISHED            1            1  131072  131072        other-UU:12      00102 00000000 0000000001ac5ff6 00000001 04000900      2      0 000000
+"""
 
     def run(argv, allowed=(0,)):
         calls.append(argv)
         if argv[0] == "/bin/ps":
             return "11\n12\n"
-        assert argv == ["/usr/sbin/lsof", "-nP", "-a", "-p", "11", "-i4", "-Fn"]
-        return "p11\nn192.168.8.2:100->1.2.3.4:443\nn*:8000\nn[::1]:1->[::2]:2\nn1.1.1.1:22->127.0.0.1:3\n"
+        assert argv == ["/usr/sbin/netstat", "-anv", "-f", "inet"]
+        return sockets
 
-    assert daemon.discover(cfg, run) == ["1.2.3.4/32"]
+    assert daemon.discover(cfg, run) == ["1.2.3.4/32", "5.6.7.8/32"]
     assert len(calls) == 2
 
 
-def test_application_metadata_resolves_only_main_executable(tmp_path):
+def test_application_bundle_matches_helpers_and_rejects_escaped_symlinks(tmp_path, monkeypatch):
     app = tmp_path / "UU.app"
-    (app / "Contents").mkdir(parents=True)
+    (app / "Contents/MacOS").mkdir(parents=True)
+    (app / "Contents/Helpers").mkdir(parents=True)
+    (app / "Contents/MacOS/UU").write_text("")
+    (app / "Contents/Helpers/UUServer").write_text("")
+    outside = tmp_path / "outside-curl"
+    outside.write_text("")
+    (app / "Contents/Helpers/escaped").symlink_to(outside)
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "UU"}))
-    entries = [{"enabled": True, "executable_path": None, "application_path": str(app)}]
-    assert daemon.executable_paths(entries) == {str(app / "Contents/MacOS/UU")}
+    entries = [{"id": "uu", "enabled": True, "executable_path": None, "application_path": str(app)}]
+    assert daemon.executable_paths(entries) == {os.path.realpath(app / "Contents/MacOS/UU")}
+
+    class Libproc:
+        def __init__(self):
+            def pidpath(pid, buffer, size):
+                buffer.value = {
+                    11: str(app / "Contents/MacOS/UU").encode(),
+                    12: str(app / "Contents/Helpers/UUServer").encode(),
+                    13: str(app / "Contents/Helpers/escaped").encode(),
+                }[pid]
+                return len(buffer.value)
+
+            self.proc_pidpath = pidpath
+
+    monkeypatch.setattr(daemon.ctypes, "CDLL", lambda path: Libproc())
+    sockets = """Proto Recv-Q Send-Q Local Address Foreign Address (state) rxbytes txbytes rhiwat shiwat process:pid state options gencnt flags flags1 usecnt rtncnt fltrs
+tcp4 0 0 10.0.0.2.1000 1.1.1.1.443 ESTABLISHED 1 1 1 1 UU:11 0 0 0 0 0 1 0 0
+tcp4 0 0 10.0.0.2.1001 8.8.8.8.443 ESTABLISHED 1 1 1 1 UUServer:12 0 0 0 0 0 1 0 0
+tcp4 0 0 10.0.0.2.1002 9.9.9.9.443 ESTABLISHED 1 1 1 1 escaped:13 0 0 0 0 0 1 0 0
+"""
+    cfg = config(apps=[{"id": "uu", "name": "UU", "application_path": str(app)}])
+    found = daemon.discover(
+        cfg, lambda argv, allowed=(0,): "11\n12\n13\n" if argv[0] == "/bin/ps" else sockets
+    )
+    assert found == ["1.1.1.1/32", "8.8.8.8/32"]
+
     (app / "Contents/Info.plist").write_bytes(
         plistlib.dumps({"CFBundleExecutable": "../../bin/sh"})
     )
@@ -570,7 +622,10 @@ def test_discovery_isolates_missing_app_and_failing_process(tmp_path, monkeypatc
     def run(argv, allowed=(0,)):
         if argv[0] == "/bin/ps":
             return "11\n12\n"
-        if argv[4] == "11":
+        if argv[0] == "/usr/sbin/netstat":
+            raise RuntimeError("socket header unavailable")
+        assert argv[:3] == ["/usr/sbin/lsof", "-b", "-nP"]
+        if argv[5] == "11":
             raise subprocess.TimeoutExpired("lsof", 8)
         return "n192.168.8.2:100->1.2.3.4:443\n"
 
@@ -579,6 +634,57 @@ def test_discovery_isolates_missing_app_and_failing_process(tmp_path, monkeypatc
     assert failures == ["gone", "11"]
     with pytest.raises(OSError):
         daemon.discover(cfg, run)  # without a failures list, preview still fails closed
+
+
+def test_discovery_failure_preserves_cached_routes_until_healthy_sweep():
+    routing = Routing()
+    cfg = config(retention_s=10)
+    assert routing.sweep(cfg, ["1.2.3.4/32"], now=100) == [["1.2.3.4/32", "added_verified"]]
+    # Discovery fails past retention_s (now=200 > 100+10): route must stay alive!
+    events = daemon.reconcile(
+        cfg,
+        routing.state,
+        [],
+        copy.deepcopy(routing.table),
+        ("192.168.8.1", "en0"),
+        lambda: copy.deepcopy(routing.table),
+        routing.mutate,
+        routing.persist,
+        200,
+        preserve_cache=True,
+    )
+    assert events == []
+    assert "1.2.3.4/32" in routing.table
+    assert routing.state["owned"]["1.2.3.4/32"]["phase"] == "owned"
+    # Once a healthy sweep runs and confirms no live socket, expired route is removed.
+    assert routing.sweep(cfg, [], now=205) == [["1.2.3.4/32", "removed"]]
+    assert "1.2.3.4/32" not in routing.table
+
+
+def test_auto_physical_gateway_handles_utun_default_and_cloned_arp():
+    raw_table = """Internet:
+Destination Gateway Flags Netif Expire
+0/1 link#25 UScg utun4
+default 10.254.4.1 UGScg utun4
+default 192.168.3.1 UGScIg en1
+192.168.3 link#15 UCS en1
+192.168.3.1/32 link#15 UCS en1
+192.168.3.1 ac:8b:a9:10:dd:cf UHLW en1 1194
+"""
+
+    def run(argv, allowed=(0,)):
+        if argv[0].endswith("netstat"):
+            return raw_table
+        if argv[0].endswith("networksetup"):
+            return "Device: en0\nDevice: en1\n"
+        if argv == ["/sbin/ifconfig", "en1"]:
+            return "status: active\n"
+        return "status: inactive\n"
+
+    routes = daemon.route_table(run)
+    assert routes["192.168.3.1/32"]["flags"] == "UCS"
+    auto_cfg = VpnBypassConfig(enabled=True).model_dump()
+    assert daemon.physical_gateway(auto_cfg, routes, run) == ("192.168.3.1", "en1")
 
 
 @pytest.mark.parametrize("field,value", [("gateway", 1), ("interface", ["en0"])])

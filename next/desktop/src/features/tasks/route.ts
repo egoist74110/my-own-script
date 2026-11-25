@@ -2,6 +2,7 @@
 // 一次运行 = 一趟列车，步骤是站点；终态运行里没走到的站一律显示“没有执行”，不得再转圈。
 import {
   formatDuration,
+  isCancelPending,
   type EffectView,
   type RunStatus,
   type StepView,
@@ -56,8 +57,9 @@ export function isRunActive(status?: RunStatus | null): boolean {
  * pending / running / skipped 一律是 skip（“没有执行”）；唯一例外是需核实的运行里仍标 running 的步骤，显示需核实。
  */
 export function stationState(
-  step: Pick<StepView, 'status'>,
+  step: Pick<StepView, 'status'> & Partial<Pick<StepView, 'kind'>>,
   runStatus?: RunStatus | null,
+  reasonCode?: string | null,
 ): StationState {
   switch (step.status) {
     case 'succeeded':
@@ -65,7 +67,7 @@ export function stationState(
     case 'failed':
       return 'fail'
     case 'unknown':
-      return 'verify'
+      return step.kind === 'build' && isCancelPending(runStatus, reasonCode) ? 'here' : 'verify'
     case 'skipped':
       return 'skip'
     default:
@@ -83,6 +85,7 @@ export interface StationContext {
   effects?: EffectView[] | null
   /** 运行的 summary（失败原因）。 */
   summary?: string | null
+  reasonCode?: string | null
 }
 
 /** 站点标题：有目标名称就写“测试 · 构建”，取不到才回退“目标 N 构建”。 */
@@ -249,7 +252,7 @@ export function buildStations(
   ctx?: StationContext,
 ): Station[] {
   return steps.map((s) => {
-    let state = stationState(s, runStatus)
+    let state = stationState(s, runStatus, ctx?.reasonCode)
     const made = createdId(s, ctx)
     // 已经在 ADO 创建了东西却被判成“没有执行”：按运行结果显示失败/需核实
     if (made && state === 'skip') {
@@ -272,7 +275,14 @@ export function buildStations(
       kind: s.kind,
       name: stepName(s, t?.name),
       state,
-      sub: stationSub(s, state, nowMs, ctx),
+      sub:
+        s.kind === 'build' &&
+        state === 'here' &&
+        (runStatus === 'cancelling' || isCancelPending(runStatus, ctx?.reasonCode))
+          ? made
+            ? `#${made}，停止中`
+            : '停止中'
+          : stationSub(s, state, nowMs, ctx),
       detail,
       link: s.kind === 'build' ? linkOf(s) : undefined,
     }
@@ -299,9 +309,12 @@ export function runDots(
   steps: StepView[] | undefined,
   status: RunStatus | null | undefined,
   fallbackCount = 3,
+  reasonCode?: string | null,
 ): DotState[] {
-  if (steps && steps.length > 0) return steps.map((s) => stationToDot(stationState(s, status)))
-  return coarseDots(status, fallbackCount)
+  if (steps && steps.length > 0) {
+    return steps.map((s) => stationToDot(stationState(s, status, reasonCode)))
+  }
+  return coarseDots(isCancelPending(status, reasonCode) ? 'cancelling' : status, fallbackCount)
 }
 
 /** 只知道运行结果、不知道停在哪一站时的粗略线路：不假装知道哪一站出了问题，整条线统一表示结果。 */

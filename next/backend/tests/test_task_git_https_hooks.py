@@ -164,6 +164,9 @@ async def test_dirty_missing_origin_and_non_worktree_messages(repository, tmp_pa
     (local / "file").write_text("dirty")
     with pytest.raises(SettingsError, match="工作区有未提交改动"):
         await adapter.preflight(local)
+    # 任务未配置任何更新/合并/推送规则时，脏工作区不阻止预检。
+    idle = {**TASK, "git_flow": {"update_branches": [], "merges": [], "push_branches": []}}
+    await adapter.preflight(local, idle)
     (local / "file").write_text("base\n")
     git(local, "remote", "remove", "origin")
     with pytest.raises(SettingsError, match="未配置有效地址"):

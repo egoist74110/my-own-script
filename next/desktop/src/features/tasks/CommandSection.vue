@@ -6,8 +6,8 @@ import StatusPill from '@/components/StatusPill.vue'
 import Tag from '@/components/Tag.vue'
 import {
   commandRouteText,
+  commandPillState,
   formatRelativeTime,
-  mapStatusToPill,
   releaseErrorText,
   type CommandView,
   type ReleaseView,
@@ -76,7 +76,7 @@ function lastText(c: CommandView): string {
         <div class="cmd-last">
           <StatusPill
             v-if="c.active_run_id || c.last_run"
-            :state="mapStatusToPill(true, c.active_run_id ? 'running' : c.last_run?.status)"
+            :state="commandPillState(c) ?? 'queued'"
           />
           <span class="when">{{ lastText(c) }}</span>
         </div>

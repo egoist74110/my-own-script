@@ -117,6 +117,7 @@ class LastRunSummary(BaseModel):
     operation: Operation
     created_at: str
     finished_at: str | None
+    reason_code: str | None = None
 
 
 class TaskView(DynamicTask):
@@ -194,7 +195,9 @@ class RunResponse(BaseModel):
     operation: Operation
     status: RunStatus
     phase: str
-    reason_code: str | None
+    reason_code: str | None = Field(
+        description="cancel_pending 表示已向 ADO 请求取消，构建仍在停止中。"
+    )
     created_at: str
     started_at: str | None
     updated_at: str

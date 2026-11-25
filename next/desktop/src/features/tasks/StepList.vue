@@ -13,6 +13,7 @@ import { buildStations, type Station } from './route'
 const props = defineProps<{
   steps: StepView[]
   runStatus?: RunStatus | null
+  reasonCode?: string | null
   /** 仓库线路色（CSS 颜色值）。 */
   color?: string
   /** 运行快照里的目标（站名用目标名称、副标题写构建定义与环境）。 */
@@ -30,6 +31,7 @@ const stations = computed<Station[]>(() =>
     targets: props.targets,
     effects: props.effects,
     summary: props.summary,
+    reasonCode: props.reasonCode,
   }),
 )
 

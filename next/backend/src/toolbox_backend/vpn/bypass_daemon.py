@@ -139,7 +139,8 @@ def route_table(run=command):
         if len(parts) < 4 or not re.match(r"^(default|[0-9])", parts[0]):
             continue
         dest, gw, flags, interface = parts[:4]
-        if "I" in flags:  # interface scoped route is not our unscoped route
+        # Skip interface-scoped entries and cloned L2 ARP neighbor cache rows.
+        if "I" in flags or ("W" in flags and "G" not in flags):
             continue
         if dest == "default":
             net = "0.0.0.0/0"
@@ -156,40 +157,127 @@ def route_table(run=command):
     return routes
 
 
-def physical_gateway(config, routes, run=command):
-    gw, iface = config["gateway"], config["interface"]
-    if not gw or not iface:
-        raise RuntimeError("configure both a physical IPv4 gateway and interface")
-    ports = run(["/usr/sbin/networksetup", "-listallhardwareports"])
-    if iface not in re.findall(r"^Device: (en[0-9]+)$", ports, flags=re.M):
-        raise RuntimeError("interface is not a known physical hardware port")
-    link = run(["/sbin/ifconfig", iface])
-    if not re.search(r"^\s*status: active\s*$", link, flags=re.M):
-        raise RuntimeError("physical interface has no active link")
+def _on_link(gw, iface, routes):
     address = ipaddress.IPv4Address(gw)
-    if not any(
+    return any(
         address in ipaddress.IPv4Network(net)
         and row["interface"] == iface
         and "U" in row["flags"]
         and "G" not in row["flags"]
         and row["gateway"].startswith("link#")
         for net, row in routes.items()
+    )
+
+
+def _active_link(iface, cache, run):
+    if iface not in cache:
+        link = run(["/sbin/ifconfig", iface])
+        cache[iface] = bool(re.search(r"^\s*status: active\s*$", link, flags=re.M))
+    return cache[iface]
+
+
+def _valid_physical_candidate(gw, iface, routes, active, run):
+    if not gw or "/" in gw:
+        return False
+    try:
+        if not target(gw).endswith("/32"):
+            return False
+    except ValueError:
+        return False
+    return _on_link(gw, iface, routes) and _active_link(iface, active, run)
+
+
+def physical_gateway(config, routes, run=command):
+    gw, iface = config["gateway"], config["interface"]
+    if gw and not iface:
+        raise RuntimeError("configure a physical interface when specifying gateway")
+    ports = run(["/usr/sbin/networksetup", "-listallhardwareports"])
+    known = re.findall(r"^Device: (en[0-9]+)$", ports, flags=re.M)
+    if iface and iface not in known:
+        raise RuntimeError("interface is not a known physical hardware port")
+    active = {}
+    if gw and iface:
+        if not _active_link(iface, active, run):
+            raise RuntimeError("physical interface has no active link")
+        if not _on_link(gw, iface, routes):
+            raise RuntimeError("gateway has no active on-link physical route")
+        return gw, iface
+    allowed = {iface} if iface else set(known)
+    if not allowed:
+        raise RuntimeError("no physical hardware ports found")
+    default = routes.get("0.0.0.0/0")
+    if (
+        default
+        and default["interface"] in allowed
+        and "U" in default["flags"]
+        and "G" in default["flags"]
+        and _valid_physical_candidate(default["gateway"], default["interface"], routes, active, run)
     ):
-        raise RuntimeError("gateway has no active on-link physical route")
-    return gw, iface
+        return default["gateway"], default["interface"]
+    # When VPN replaces unscoped default with utun, inspect scoped default routes too.
+    text = run(["/usr/sbin/netstat", "-rn", "-f", "inet"])
+    seen = set()
+    for scoped in (False, True):
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or parts[0] != "default":
+                continue
+            cand_gw, flags, cand_iface = parts[1], parts[2], parts[3]
+            if ("I" in flags) != scoped or (cand_gw, cand_iface) in seen:
+                continue
+            if cand_iface in allowed and "U" in flags and "G" in flags:
+                seen.add((cand_gw, cand_iface))
+                if _valid_physical_candidate(cand_gw, cand_iface, routes, active, run):
+                    return cand_gw, cand_iface
+    # Fallback to DHCP router on active physical ports with an on-link IPv4 subnet.
+    for cand_iface in [iface] if iface else known:
+        if not any(
+            row["interface"] == cand_iface
+            and "U" in row["flags"]
+            and "G" not in row["flags"]
+            and row["gateway"].startswith("link#")
+            for row in routes.values()
+        ):
+            continue
+        if not _active_link(cand_iface, active, run):
+            continue
+        router = run(["/usr/sbin/ipconfig", "getoption", cand_iface, "router"], (0, 1)).strip()
+        if (router, cand_iface) not in seen and _valid_physical_candidate(
+            router, cand_iface, routes, active, run
+        ):
+            return router, cand_iface
+    raise RuntimeError("no active physical IPv4 gateway")
 
 
-def executable_paths(apps, failures=None):
-    paths = set()
+def app_targets(apps, failures=None):
+    exact_paths = set()
+    bundle_prefixes = []
     for app in apps:
         if not app["enabled"]:
             continue
         try:
-            paths.add(app_executable(app))
+            main_exe = app_executable(app)
+            exact_paths.add(main_exe)
+            if app["application_path"]:
+                bundle_real = os.path.realpath(app["application_path"])
+                contents_real = os.path.realpath(Path(app["application_path"]) / "Contents")
+                prefix = contents_real + "/"
+                if (
+                    not bundle_real.endswith(".app")
+                    or contents_real != bundle_real + "/Contents"
+                    or not main_exe.startswith(prefix)
+                ):
+                    raise RuntimeError("app contents leaves bundle")
+                bundle_prefixes.append(prefix)
         except RECOVERABLE:
             if failures is None:
                 raise
             failures.append(app["id"])  # e.g. uninstalled app; other apps continue
+    return exact_paths, tuple(sorted(set(bundle_prefixes)))
+
+
+def executable_paths(apps, failures=None):
+    paths, _ = app_targets(apps, failures)
     return paths
 
 
@@ -237,32 +325,93 @@ def discoverable(net, routes, gateway, owned=None):
     )
 
 
-def discover(config, run=command, routes=None, failures=None, owned=None):
+def _parse_netstat_sockets(text, matched_pids):
+    tail = None
+    for line in text.splitlines():
+        if "Foreign Address" in line and "process:pid" in line:
+            tail = len(line.split("process:pid", 1)[1].split())
+            break
+    if tail is None:
+        raise RuntimeError("unrecognized socket table")
+    peers_by_pid = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < tail + 6 or parts[0] not in {"tcp4", "tcp46", "udp4", "udp46"}:
+            continue
+        _, sep, pid = parts[-(tail + 1)].rpartition(":")
+        if not sep or pid not in matched_pids:
+            continue
+        remote, dot, port = parts[4].rpartition(".")
+        if not dot or not port.isdigit() or remote.count(".") != 3:
+            continue
+        peers_by_pid.setdefault(pid, []).append(remote)
+    return peers_by_pid
+
+
+def _record_endpoint(found, remote, routes, gateway, owned):
+    try:
+        net = target(remote)
+    except ValueError:
+        return
+    if routes is not None and not discoverable(net, routes, gateway, owned):
+        return
+    found.add(net)
+    if len(found) > MAX_ROUTES:
+        raise RuntimeError("too many discovered endpoints")
+
+
+def discover(config, run=command, routes=None, failures=None, owned=None, gateway=None):
     """Match kernel executable paths, never argv or process-name substring.
 
-    With routes, keep only endpoints safe to divert (see discoverable). With a
-    failures list, per-app/per-process errors are recorded and skipped instead
-    of aborting the whole discovery.
+    Uses `netstat -anv -f inet` so socket inspection never stats mounted
+    filesystems (immune to unresponsive NFS/SMB/FUSE mounts), falling back to
+    `lsof -b` only if socket table headers are unavailable.
     """
-    paths = executable_paths(config["apps"], failures)
-    if not paths:
+    exact_paths, bundle_prefixes = app_targets(config["apps"], failures)
+    if not exact_paths and not bundle_prefixes:
         return []
-    gateway = (config["gateway"], config["interface"]) if config["gateway"] else None
+    if gateway is None and config["gateway"] and config["interface"]:
+        gateway = (config["gateway"], config["interface"])
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
     libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
     libproc.proc_pidpath.restype = ctypes.c_int
     pids = run(["/bin/ps", "-axo", "pid="]).split()
-    found = set()
+    matched_pids = {}
     for value in pids:
         if not value.isdigit():
             continue
         buffer = ctypes.create_string_buffer(4096)
         if libproc.proc_pidpath(int(value), buffer, len(buffer)) <= 0:
             continue  # processes may exit or be inaccessible
-        if os.path.realpath(os.fsdecode(buffer.value)) not in paths:
-            continue
+        exe_real = os.path.realpath(os.fsdecode(buffer.value))
+        if exe_real in exact_paths or any(
+            exe_real.startswith(prefix) for prefix in bundle_prefixes
+        ):
+            matched_pids[value] = buffer.value
+    if not matched_pids:
+        return []
+    found = set()
+    peers_by_pid = None
+    try:
+        peers_by_pid = _parse_netstat_sockets(
+            run(["/usr/sbin/netstat", "-anv", "-f", "inet"]), matched_pids
+        )
+    except RECOVERABLE:
+        peers_by_pid = None
+    if peers_by_pid is not None:
+        for value, remotes in peers_by_pid.items():
+            again = ctypes.create_string_buffer(4096)
+            if (
+                libproc.proc_pidpath(int(value), again, len(again)) <= 0
+                or again.value != matched_pids[value]
+            ):
+                continue
+            for remote in remotes:
+                _record_endpoint(found, remote, routes, gateway, owned)
+        return sorted(found)
+    for value, initial_raw in sorted(matched_pids.items()):
         try:
-            output = run(["/usr/sbin/lsof", "-nP", "-a", "-p", value, "-i4", "-Fn"], (0, 1))
+            output = run(["/usr/sbin/lsof", "-b", "-nP", "-a", "-p", value, "-i4", "-Fn"], (0, 1))
         except RECOVERABLE:
             if failures is None:
                 raise
@@ -270,21 +419,13 @@ def discover(config, run=command, routes=None, failures=None, owned=None):
             continue
         # Recheck identity after lsof to mitigate PID reuse.
         again = ctypes.create_string_buffer(4096)
-        if libproc.proc_pidpath(int(value), again, len(again)) <= 0 or again.value != buffer.value:
+        if libproc.proc_pidpath(int(value), again, len(again)) <= 0 or again.value != initial_raw:
             continue
         for line in output.splitlines():
             if not line.startswith("n") or "->" not in line:
                 continue
             remote = line.split("->", 1)[1].split(":", 1)[0]
-            try:
-                net = target(remote)
-            except ValueError:
-                continue
-            if routes is not None and not discoverable(net, routes, gateway, owned):
-                continue
-            found.add(net)
-            if len(found) > MAX_ROUTES:
-                raise RuntimeError("too many discovered endpoints")
+            _record_endpoint(found, remote, routes, gateway, owned)
     return sorted(found)
 
 
@@ -297,14 +438,30 @@ def matches(row, owner):
     )
 
 
-def reconcile(config, state, discovered, routes, gateway, read_routes, mutate, persist, now):
+def reconcile(
+    config,
+    state,
+    discovered,
+    routes,
+    gateway,
+    read_routes,
+    mutate,
+    persist,
+    now,
+    preserve_cache=False,
+):
     """Durable ownership journal. Never adopt existing routes or replace conflicts."""
     cache, owned = state["cache"], state["owned"]
     for net in discovered:
         cache[net] = now
-    state["cache"] = cache = {
-        net: seen for net, seen in cache.items() if 0 <= now - seen <= config["retention_s"]
-    }
+    if preserve_cache and config["enabled"]:
+        # Discovery failed partially/completely; keep existing cached endpoints so
+        # active routes are not torn down after retention_s due to probe errors.
+        state["cache"] = cache = {net: now if seen > now else seen for net, seen in cache.items()}
+    else:
+        state["cache"] = cache = {
+            net: seen for net, seen in cache.items() if 0 <= now - seen <= config["retention_s"]
+        }
     desired = set(config["targets"]) | set(cache) if config["enabled"] else set()
     if len(desired | set(owned)) > MAX_ROUTES:
         raise RuntimeError("route capacity exceeded; no changes made")
@@ -399,6 +556,11 @@ def config_hash(config):
     ).hexdigest()
 
 
+def helper_hash(source=None):
+    raw = Path(__file__).read_bytes() if source is None else source.encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def save_json(path, value, mode=0o600):
     protected(ROOT, directory=True)
     if path.exists() or path.is_symlink():
@@ -425,7 +587,7 @@ def save_state(state):
     save_json(ROOT / "state.json", state)
 
 
-def publish_status(config, state, routes, events, errors, now):
+def publish_status(config, state, routes, events, errors, now, gateway=None):
     desired = (set(config["targets"]) | set(state["cache"])) if config["enabled"] else set()
     rows = []
     for net in sorted(desired | set(state["owned"])):
@@ -445,7 +607,10 @@ def publish_status(config, state, routes, events, errors, now):
         ROOT / "status.json",
         {
             "config_hash": config_hash(config),
+            "helper_hash": helper_hash(),
             "enabled": config["enabled"],
+            "gateway": gateway[0] if gateway else None,
+            "interface": gateway[1] if gateway else None,
             "last_sweep_at": now,
             "pid": os.getpid(),
             "events": events,
@@ -458,7 +623,7 @@ def publish_status(config, state, routes, events, errors, now):
 
 def sweep_once(config, action):
     state = {"cache": {}, "owned": {}}
-    routes, events, errors = {}, [], []
+    routes, events, errors, gateway = {}, [], [], None
     try:
         state_path = ROOT / "state.json"
         if state_path.exists() or state_path.is_symlink():
@@ -469,16 +634,18 @@ def sweep_once(config, action):
         # Undo requires no gateway or app discovery, and can never add a route.
         # An unavailable gateway or a failing app must not block cleanup of
         # routes that are no longer desired, nor maintenance of other targets.
-        gateway, discovered = None, []
+        discovered, failures = [], []
         if config["enabled"]:
             try:
                 gateway = physical_gateway(config, routes)
             except RECOVERABLE:
                 errors.append(GATEWAY_ERROR)
-            failures = []
+            probe_config = (
+                dict(config, gateway=gateway[0], interface=gateway[1]) if gateway else config
+            )
             try:
                 discovered = discover(
-                    config, routes=routes, failures=failures, owned=state["owned"]
+                    probe_config, routes=routes, failures=failures, owned=state["owned"]
                 )
             except RECOVERABLE:
                 failures.append("discovery")
@@ -509,6 +676,7 @@ def sweep_once(config, action):
             mutate,
             save_state,
             time.time(),
+            preserve_cache=bool(failures),
         )
         if any(e[1].endswith("_failed") for e in events):
             errors.append(ROUTE_ERROR)
@@ -517,7 +685,8 @@ def sweep_once(config, action):
         # No paths, process output, or app metadata in the world-readable report.
         errors = ["路由检查、应用发现或修复失败；将在下一周期重试。"]
         routes = {}  # Never publish a successful verification from a stale table.
-    publish_status(config, state, routes, events, errors, time.time())
+        gateway = None
+    publish_status(config, state, routes, events, errors, time.time(), gateway)
     return 1 if errors else (2 if any("conflict" in e[1] for e in events) else 0)
 
 
@@ -574,7 +743,10 @@ def main(argv=None):
                     ROOT / "status.json",
                     {
                         "config_hash": None,
+                        "helper_hash": helper_hash(),
                         "enabled": False,
+                        "gateway": None,
+                        "interface": None,
                         "last_sweep_at": time.time(),
                         "pid": os.getpid(),
                         "events": [],

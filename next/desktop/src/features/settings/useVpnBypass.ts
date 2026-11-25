@@ -154,7 +154,8 @@ export function useVpnBypass() {
     const out: string[] = []
     if (c.gateway && !isIpv4(c.gateway)) out.push('网关必须是 IPv4 地址')
     if (c.interface && !/^en[0-9]+$/.test(c.interface)) out.push('网卡名格式应为 en0、en1…')
-    if (c.enabled && (!c.gateway || !c.interface)) out.push('启用分流需同时填写网关与网卡')
+    if (c.gateway && !c.interface)
+      out.push('指定物理网关时需同时填写物理网卡（或将两者留空以自动探测）')
     if (!(c.interval_s >= 5 && c.interval_s <= 300)) out.push('扫描间隔需在 5–300 秒')
     if (!(c.retention_s >= 0 && c.retention_s <= 3600)) out.push('路由保留时间需在 0–3600 秒')
     if (c.apps.length > 32) out.push('应用规则最多 32 条')

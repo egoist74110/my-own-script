@@ -491,12 +491,12 @@ class RunStore:
             self._require()
             .execute(
                 """WITH ranked AS (
-                SELECT task_id,run_id,status,operation,created_at,finished_at,
+                SELECT task_id,run_id,status,operation,created_at,finished_at,reason_code,
                        row_number() OVER (
                            PARTITION BY task_id ORDER BY created_at DESC,run_id DESC
                        ) AS position
                 FROM runs
-            ) SELECT task_id,run_id,status,operation,created_at,finished_at,position
+            ) SELECT task_id,run_id,status,operation,created_at,finished_at,reason_code,position
               FROM ranked WHERE position=1 OR status IN (?,?,?,?)""",
                 ACTIVE,
             )
@@ -509,7 +509,9 @@ class RunStore:
             if row["position"] == 1:
                 latest[row["task_id"]] = {
                     key: row[key]
-                    for key in ("run_id", "status", "operation", "created_at", "finished_at")
+                    for key in (
+                        "run_id", "status", "operation", "created_at", "finished_at", "reason_code"
+                    )
                 }
         return active, latest
 

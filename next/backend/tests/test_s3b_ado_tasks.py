@@ -9,11 +9,15 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from toolbox_backend.adapters import ado_tasks
 from toolbox_backend.adapters.ado_read import AdoRead
 from toolbox_backend.adapters.ado_tasks import AdoTaskExecutor
 from toolbox_backend.adapters.fake_task_ado import FakeTaskADO
 from toolbox_backend.adapters.run_store import RunStore
+from toolbox_backend.domain.errors import SettingsError
 from toolbox_backend.domain.settings import Library, Project
+from toolbox_backend.domain.task_execution import ExecutionOutcome
+from toolbox_backend.services import runs
 from toolbox_backend.services.runs import ExecutionContext, RunService
 
 
@@ -462,6 +466,148 @@ async def test_owned_build_cancel_requires_terminal_confirmation(task_harness):
     assert result["status"] == "cancelled"
     assert sum(w[0] == "PATCH" and "/build/builds/" in w[1] for w in fake.writes) == 1
     assert not any("/release/" in w[1] for w in fake.writes)
+
+
+@pytest.mark.parametrize("stays_cancelling", [False, True])
+async def test_slow_build_cancellation(task_harness, monkeypatch, stays_cancelling):
+    fake, executor, store, service, task = task_harness
+    run = await create_run(task_harness)
+    rid = run["run_id"]
+    stop = asyncio.Event()
+    now = 100
+    cancel_at = None
+    monkeypatch.setattr(ado_tasks, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(runs, "time", SimpleNamespace(monotonic=lambda: now))
+    if stays_cancelling:
+        monkeypatch.setattr(executor, "cancel_build_wait", 120)
+    original = fake.handle
+
+    def handle(request):
+        nonlocal cancel_at
+        response = original(request)
+        if not request.url.path.endswith(("/builds", f"/builds/{fake.next_build}")):
+            return response
+        if request.method == "POST":
+            fake.builds[fake.next_build].update(status="inProgress", result=None)
+        elif request.method == "PATCH":
+            cancel_at = now
+            fake.builds[fake.next_build].update(status="cancelling", result=None)
+        return response
+
+    async def advance(_context, _seconds):
+        nonlocal now
+        if not stop.is_set():
+            await store.cancel(rid)
+            stop.set()
+        else:
+            now += 30
+            assert (await store.get(rid))["status"] == "cancelling"
+            if not stays_cancelling and now - cancel_at >= 270:
+                fake.builds[fake.next_build].update(status="completed", result="canceled")
+
+    monkeypatch.setattr(fake, "handle", handle)
+    monkeypatch.setattr(executor, "pause", advance)
+    await service._execute_worker(rid, stop)
+    result = await store.get(rid)
+    events = (await store.events(rid))["items"]
+    assert not any(e["payload"].get("reason_code") == "remote_running" for e in events)
+    progress = [
+        e["payload"]["text"]
+        for e in events
+        if e["type"] == "log" and "ADO 仍在取消中" in e["payload"]["text"]
+    ]
+    assert len(progress) >= 3 and any("90 秒" in line for line in progress)
+    assert [w[0] for w in fake.writes] == ["POST", "PATCH"]
+    if not stays_cancelling:
+        assert result["status"] == "cancelled"
+        assert not any(e["payload"].get("status") == "unknown" for e in events)
+        assert not store.active_snapshots()
+        return
+
+    assert (result["status"], result["reason_code"]) == ("unknown", "cancel_pending")
+    assert now - cancel_at == 120
+    assert result["stop_reason"] == "user" and result["finished_at"] is None
+    _, latest = store.task_summaries()
+    assert latest[task["id"]]["reason_code"] == "cancel_pending"
+    competing_run = dict(
+        task_id="task:competing",
+        operation=run["operation"],
+        request_id=str(uuid.uuid4()),
+        request_hash="hash",
+        config_revision=1,
+        snapshot=task,
+        resources=["fake:release"],
+        steps=[],
+        deadline_at=run["deadline_at"],
+    )
+    with pytest.raises(SettingsError, match="资源") as exc:
+        await store.create(**competing_run)
+    assert exc.value.code == "resource_active"
+
+    await service._recovery_round()
+    await asyncio.gather(*service.reconciliations.values())
+    result = await store.get(rid)
+    assert result["reason_code"] == "cancel_pending"
+    assert result["summary"] == "ADO 仍在停止构建"
+    fake.builds[fake.next_build].update(status="completed", result="canceled")
+    await service.reconcile(rid)
+    assert not service.reconciliations
+    assert (await store.get(rid))["status"] == "unknown"
+    now += 5
+    await service._recovery_round()
+    await asyncio.gather(*service.reconciliations.values())
+    assert (await store.get(rid))["status"] == "cancelled"
+    assert [w[0] for w in fake.writes] == ["POST", "PATCH"]
+    assert (await store.create(**competing_run))["status"] == "queued"
+
+
+async def test_cancel_during_reused_build_does_not_patch(task_harness, monkeypatch):
+    fake, executor, store, service, _ = task_harness
+    run = await create_run(task_harness)
+    fake.builds[11].update(status="inProgress", result=None)
+    stop = asyncio.Event()
+
+    async def request_stop(_context, _seconds):
+        await store.cancel(run["run_id"])
+        stop.set()
+
+    monkeypatch.setattr(executor, "pause", request_stop)
+    await service._execute_worker(run["run_id"], stop)
+    result = await store.get(run["run_id"])
+    assert (result["status"], result["reason_code"]) == ("unknown", "remote_running")
+    assert any(step["checkpoint"].get("owned") is False for step in result["steps"])
+    assert fake.writes == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "elapsed", "expected"),
+    [
+        ("remote_running", 890, "pending"),
+        ("remote_running", 900, "manual_required"),
+        ("cancel_pending", 900, "pending"),
+        ("cancel_pending", 1790, "pending"),
+        ("cancel_pending", 1800, "manual_required"),
+    ],
+)
+async def test_cancel_pending_recovery_window(task_harness, monkeypatch, reason, elapsed, expected):
+    _, _, store, service, _ = task_harness
+    run = await create_run(task_harness)
+    rid = run["run_id"]
+    await store.transition(rid, run["state_version"], "running")
+    await service._finish(rid, ExecutionOutcome("unknown", reason))
+    observed = []
+
+    async def started(_):
+        return (datetime.now(UTC) - timedelta(seconds=elapsed)).isoformat()
+
+    async def reconcile(run_id):
+        observed.append(run_id)
+
+    monkeypatch.setattr(store, "recovery_started", started)
+    monkeypatch.setattr(service, "reconcile", reconcile)
+    await service._recovery_round()
+    assert (await store.get(rid))["recovery_state"] == expected
+    assert observed == ([rid] if expected == "pending" else [])
 
 
 async def test_artifact_identity_is_never_truncated(task_harness):

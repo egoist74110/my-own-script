@@ -155,7 +155,9 @@ class StatePayload(BaseModel):
     status: Literal[
         "queued", "running", "cancelling", "cancelled", "succeeded", "failed", "unknown"
     ]
-    reason_code: str | None = None
+    reason_code: str | None = Field(
+        default=None, description="cancel_pending 表示已向 ADO 请求取消，构建仍在停止中。"
+    )
     updated_at: str | None = None
     started_at: str | None = None
     finished_at: str | None = None

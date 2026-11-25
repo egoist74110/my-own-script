@@ -13,6 +13,9 @@ from toolbox_backend.domain.errors import SettingsError
 from toolbox_backend.domain.task_execution import ExecutionOutcome, PreparedExecution
 from toolbox_backend.services.work_items import integer, outbound
 
+CANCEL_BUILD_WAIT_SECONDS = 600
+CANCEL_BUILD_LOG_INTERVAL = 30
+
 
 def unsupported(message):
     raise SettingsError("unsupported_task", message)
@@ -174,9 +177,18 @@ def deployment_result(env):
 
 
 class AdoTaskExecutor:
-    def __init__(self, work_items, git, *, build_interval=4, release_interval=5):
+    def __init__(
+        self,
+        work_items,
+        git,
+        *,
+        build_interval=4,
+        release_interval=5,
+        cancel_build_wait=CANCEL_BUILD_WAIT_SECONDS,
+    ):
         self.work_items, self.http, self.git = work_items, work_items.http, git
         self.build_interval, self.release_interval = build_interval, release_interval
+        self.cancel_build_wait = cancel_build_wait
 
     async def source(self, snapshot):
         source = snapshot["source"]
@@ -676,9 +688,10 @@ class AdoTaskExecutor:
         return b, True
 
     async def wait_build(self, context, target, build, owned, expected):
-        deadline = time.monotonic() + 1800
-        cancelling = False
         started, previous = time.monotonic(), None
+        deadline = started + 1800
+        cancel_started = None
+        next_cancel_log = 0
         while True:
             state = (build.get("status"), build.get("result"))
             if state != previous:
@@ -697,7 +710,7 @@ class AdoTaskExecutor:
             if context.cancelled.is_set():
                 if not owned:
                     return None
-                if not cancelling:
+                if cancel_started is None:
                     current = await context.current()
                     if current["status"] != "cancelling":
                         await context.request_stop()
@@ -709,13 +722,22 @@ class AdoTaskExecutor:
                         {"status": "cancelling"},
                         method="PATCH",
                     )
-                    cancelling = True
-                    deadline = min(deadline, time.monotonic() + 60)
-            if time.monotonic() >= deadline:
+                    cancel_started = time.monotonic()
+                    deadline = cancel_started + self.cancel_build_wait
+                    next_cancel_log = cancel_started + CANCEL_BUILD_LOG_INTERVAL
+            now = time.monotonic()
+            if cancel_started is not None and state[0] == "cancelling":
+                if now >= next_cancel_log:
+                    await context.log(f"ADO 仍在取消中（已等 {now - cancel_started:.0f} 秒）\n")
+                    next_cancel_log = now + CANCEL_BUILD_LOG_INTERVAL
+                if now >= deadline:
+                    return "cancel_pending"
+            if now >= deadline:
                 await context.request_stop("timeout")
                 return None
             await self.pause(
-                context, self.build_interval if not cancelling else min(1, self.build_interval)
+                context,
+                self.build_interval if cancel_started is None else min(1, self.build_interval),
             )
             build = await self.build(context.snapshot, target, build["id"], expected)
 
@@ -910,6 +932,11 @@ class AdoTaskExecutor:
                     return ExecutionOutcome(
                         "cancelled", "cancelled", "本 run 构建已确认停止，未继续发布"
                     )
+                if ready == "cancel_pending":
+                    await context.complete_step("unknown")
+                    return ExecutionOutcome(
+                        "unknown", "cancel_pending", "已向 ADO 请求取消，构建仍在停止中"
+                    )
                 if ready is not True:
                     await context.complete_step("unknown" if ready is None else "failed")
                     return ExecutionOutcome(
@@ -968,6 +995,7 @@ class AdoTaskExecutor:
         targets = {t["target_index"]: t for t in s["prepared"]["targets"]}
         uncertain, failed, observed = False, False, False
         cancelled_build = False
+        build_still_cancelling = False
         other_failure = False
         completed_steps = set()
         effects_by_step = {}
@@ -1034,6 +1062,11 @@ class AdoTaskExecutor:
                     b = await self.build(s, target, ident, expected)
                     if b.get("status") != "completed":
                         uncertain = True
+                        build_still_cancelling |= b.get("status") == "cancelling" and any(
+                            effect["kind"] == "build_cancel"
+                            and str(effect["intent"]["build_id"]) == str(ident)
+                            for effect in effects
+                        )
                     else:
                         build_failed = b.get("result") not in {"succeeded", "success"}
                         cancelled_build |= b.get("result") in {"canceled", "cancelled"}
@@ -1143,6 +1176,8 @@ class AdoTaskExecutor:
             elif effects:
                 uncertain = True
         if uncertain:
+            if run["reason_code"] == "cancel_pending" and build_still_cancelling:
+                return ExecutionOutcome("unknown", "cancel_pending", "ADO 仍在停止构建")
             return ExecutionOutcome("unknown", "remote_unknown", "远端结果尚未核实，预约保留")
         if failed:
             if cancelled_build and not other_failure and run["cancel_requested_at"]:

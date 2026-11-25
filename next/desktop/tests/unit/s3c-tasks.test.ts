@@ -13,8 +13,11 @@ import {
   ApiError,
   toApiError,
   type PlanResponse,
+  type RunResponse,
   type TaskView,
 } from '@/features/tasks/api'
+import { boot, json } from './boot'
+import { FakeSocket, hello, resetSeq } from './helpers'
 
 beforeEach(() => {
   setActivePinia(createPinia())
@@ -200,59 +203,59 @@ describe('S3-C 任务执行计划与确认（Preflight -> Confirm -> Start）', 
 })
 
 describe('S3-C 运行停止、取消确认与副作用说明', () => {
-  it('RunCard 停止运行弹出 Sheet 确认，提示“正在进行中的远端构建或发布可能会保持当前状态”', async () => {
-    const cancelCalled = ref<string | null>(null)
-    const runningRun = {
-      run_id: 'run-active-1',
-      task_id: 'task-1',
-      operation: 'sync_build_release' as const,
-      status: 'running' as const,
-      created_at: '2026-10-23T10:00:00Z',
-      started_at: '2026-10-23T10:00:01Z',
-      finished_at: null,
-      cancel_requested_at: null,
-      config_revision: 1,
-      deadline_at: '2026-10-23T10:30:00Z',
-      effects: [],
-      last_seq: 1,
-      log_bytes: 10,
-      phase: 'build',
-      reason_code: null,
-      recovery_state: 'none' as const,
-      request_hash: 'h',
-      request_id: 'req-1',
-      state_version: 1,
-      stop_reason: null,
-      summary: 'Running build',
-      task_snapshot: {
-        ...fakeTask,
-        revision: 1,
-        targets: [
-          {
-            name: '目标1',
-            enabled: true,
-            build_name: 'Build-Main',
-            build_kind: 'pipeline' as const,
-            release_name: 'Release-Prod',
-            release_stage_names: ['Deploy-Prod'],
-          },
-        ],
-      },
-      updated_at: '2026-10-23T10:00:01Z',
-      steps: [
+  const runningRun: RunResponse = {
+    run_id: 'run-active-1',
+    task_id: 'task-1',
+    operation: 'sync_build_release' as const,
+    status: 'running' as const,
+    created_at: '2026-10-23T10:00:00Z',
+    started_at: '2026-10-23T10:00:01Z',
+    finished_at: null,
+    cancel_requested_at: null,
+    config_revision: 1,
+    deadline_at: '2026-10-23T10:30:00Z',
+    effects: [],
+    last_seq: 1,
+    log_bytes: 10,
+    phase: 'build',
+    reason_code: null,
+    recovery_state: 'none' as const,
+    request_hash: 'h',
+    request_id: 'req-1',
+    state_version: 1,
+    stop_reason: null,
+    summary: 'Running build',
+    task_snapshot: {
+      ...fakeTask,
+      revision: 1,
+      targets: [
         {
-          run_id: 'run-active-1',
-          step_no: 1,
-          kind: 'git',
-          status: 'succeeded' as const,
-          target_index: null,
-          checkpoint: {},
-          started_at: '2026-10-23T10:00:00Z',
-          finished_at: '2026-10-23T10:00:10Z',
+          name: '目标1',
+          enabled: true,
+          build_name: 'Build-Main',
+          build_kind: 'pipeline' as const,
+          release_name: 'Release-Prod',
+          release_stage_names: ['Deploy-Prod'],
         },
       ],
-    }
+    },
+    updated_at: '2026-10-23T10:00:01Z',
+    steps: [
+      {
+        run_id: 'run-active-1',
+        step_no: 1,
+        kind: 'git',
+        status: 'succeeded' as const,
+        target_index: null,
+        checkpoint: {},
+        started_at: '2026-10-23T10:00:00Z',
+        finished_at: '2026-10-23T10:00:10Z',
+      },
+    ],
+  }
 
+  it('RunCard 停止运行弹出 Sheet 确认，提示“正在进行中的远端构建或发布可能会保持当前状态”', async () => {
+    const cancelCalled = ref<string | null>(null)
     const w = mount(RunCard, {
       props: {
         run: runningRun,
@@ -285,6 +288,75 @@ describe('S3-C 运行停止、取消确认与副作用说明', () => {
 
     expect(cancelCalled.value).toBe('run-active-1')
     w.unmount()
+  })
+
+  it('任务页和运行卡用中性提示及停止中角标显示 cancel_pending', async () => {
+    FakeSocket.reset()
+    resetSeq()
+    const run: RunResponse = {
+      ...runningRun,
+      status: 'unknown',
+      reason_code: 'cancel_pending',
+      recovery_state: 'pending',
+      summary: 'ADO 仍在停止构建',
+      steps: [
+        {
+          ...runningRun.steps[0]!,
+          kind: 'build',
+          status: 'unknown',
+          target_index: 0,
+          checkpoint: { build_id: 65415 },
+        },
+      ],
+    }
+    const last_run = {
+      run_id: run.run_id,
+      status: run.status,
+      reason_code: run.reason_code,
+      operation: run.operation,
+      created_at: run.created_at,
+      finished_at: run.finished_at,
+    }
+    const tasks = [
+      { ...fakeTask, active_run_id: run.run_id, last_run },
+      {
+        ...fakeTask,
+        id: 'task-2',
+        active_run_id: 'run-2',
+        last_run: { ...last_run, run_id: 'run-2' },
+      },
+    ]
+    localStorage.setItem('toolbox.tasks.selection', fakeTask.id)
+    const app = await boot({
+      path: '/tasks',
+      fetchImpl: (async (request: Request) => {
+        const { pathname } = new URL(request.url)
+        if (pathname === '/health') return json({ status: 'ok', version: '1', pid: 1 })
+        if (pathname === '/api/tasks') return json({ items: tasks, revision: 1 })
+        if (pathname === '/api/runs') return json({ items: [run], cursor: null })
+        if (pathname === `/api/runs/${run.run_id}`) return json(run)
+        if (pathname.endsWith('/events')) return json({ items: [], next_seq: 1, has_more: false })
+        return json({})
+      }) as typeof fetch,
+    })
+    try {
+      app.sock.emit(hello())
+      await flushPromises()
+      const card = app.wrapper.get('[data-testid=run-card]')
+      const banner = card.get('[data-testid=cancel-pending-banner]')
+      expect(banner.attributes('data-tone')).toBe('info')
+      expect(banner.text()).toContain('已请求 ADO 取消，等待构建停止，通常几分钟内完成。')
+      expect(banner.text()).toContain('停止不会回滚已部署内容。')
+      expect(banner.get('[data-testid=reconcile-btn]').text()).toBe('立即核对')
+      expect(card.get('[data-testid=station-sub-1]').text()).toContain('停止中')
+      expect(card.text()).not.toContain('需核实')
+      expect(app.wrapper.find('[data-testid=unknown-banner]').exists()).toBe(false)
+      for (const id of ['task-row-task-1', 'task-row-task-2', `run-history-row-${run.run_id}`]) {
+        expect(app.wrapper.get(`[data-testid="${id}"] .pill`).text()).toBe('停止中')
+      }
+    } finally {
+      await app.done()
+    }
   })
 })
 
@@ -321,6 +393,8 @@ describe('S3-C 错误码映射与辅助函数', () => {
     expect(mapStatusToPill(true, 'failed')).toBe('failed')
     expect(mapStatusToPill(true, 'cancelled')).toBe('cancelled')
     expect(mapStatusToPill(true, 'unknown')).toBe('verify')
+    expect(mapStatusToPill(true, 'unknown', 'remote_running')).toBe('verify')
+    expect(mapStatusToPill(true, 'unknown', 'cancel_pending')).toBe('stopping')
   })
 
   it('formatDuration 格式化秒数与时间差', () => {

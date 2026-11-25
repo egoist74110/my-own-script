@@ -361,7 +361,12 @@ class GitAdapter:
                     message=f"仓库正在 merge、rebase 或 cherry-pick（{marker}）；"
                     "请先完成或中止该操作",
                 )
-        status = await self.command(root, ["status", "--porcelain"], lock_fd=fd)
+        flow = (task or {}).get("git_flow") or {}
+        # 未配置更新/合并/推送规则时不会切分支或合并，工作区脏不构成风险。
+        mutates = task is None or any(
+            flow.get(k) for k in ("update_branches", "merges", "push_branches")
+        )
+        status = await self.command(root, ["status", "--porcelain"], lock_fd=fd) if mutates else ""
         if status:
             raise GitFailure(
                 "unsafe_repository", message="工作区有未提交改动；请先提交或自行保存改动后重试"

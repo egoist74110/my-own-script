@@ -20,6 +20,9 @@ from toolbox_backend.services.tasks import execution_fields, find_task, validate
 
 logger = logging.getLogger(__name__)
 LOST_WORKER_DIAGNOSTIC = "运行收尾未落盘；保留预约，等待只读恢复"
+RECOVERY_WINDOW_SECONDS = 900
+CANCEL_PENDING_RECOVERY_WINDOW_SECONDS = 1800
+RECONCILE_MIN_INTERVAL_SECONDS = 5
 
 
 class ExecutionContext:
@@ -98,6 +101,7 @@ class RunService:
         self.lost_workers = {}
         self.cancellations = {}
         self.reconciliations = {}
+        self._reconcile_after = {}
         self.acceptances = set()
         self._semaphore = asyncio.Semaphore(4)
         self.closing = False
@@ -119,6 +123,10 @@ class RunService:
                 pass  # A failed journal is exposed by HTTP; never resume writes.
 
     async def _recovery_round(self):
+        now = time.monotonic()
+        self._reconcile_after = {
+            rid: until for rid, until in self._reconcile_after.items() if until > now
+        }
         # Only exited workers may be recovered in-process; never disturb live workers.
         for rid in list(self.lost_workers):
             try:
@@ -133,7 +141,12 @@ class RunService:
                 if run["recovery_state"] == "manual_required":
                     continue
                 started = datetime.fromisoformat(await self.store.recovery_started(run["run_id"]))
-                if (datetime.now(UTC) - started).total_seconds() >= 900:
+                window = (
+                    CANCEL_PENDING_RECOVERY_WINDOW_SECONDS
+                    if run["reason_code"] == "cancel_pending"
+                    else RECOVERY_WINDOW_SECONDS
+                )
+                if (datetime.now(UTC) - started).total_seconds() >= window:
                     await self.store.transition(
                         run["run_id"],
                         run["state_version"],
@@ -303,18 +316,26 @@ class RunService:
                 run["status"] == "unknown"
                 and run["summary"]
                 and outcome.status in {"unknown", "failed"}
+                and outcome.reason_code != "cancel_pending"
             ):
                 # 首次失败的具体原因优先；只读核实只能补充结论。
                 prior = run["summary"]
                 summary = prior if not summary or summary in prior else prior + "；" + summary
             try:
+                recovery_state = "pending" if outcome.status == "unknown" else "none"
+                if (
+                    outcome.status == "unknown"
+                    and run["reason_code"] == "cancel_pending"
+                    and run["recovery_state"] == "manual_required"
+                ):
+                    recovery_state = "manual_required"
                 await self.store.transition(
                     rid,
                     run["state_version"],
                     outcome.status,
                     reason_code=outcome.reason_code,
                     summary=summary,
-                    recovery_state="pending" if outcome.status == "unknown" else "none",
+                    recovery_state=recovery_state,
                 )
                 await self.store.log(
                     rid, f"{'核实结论' if run['status'] == 'unknown' else '执行结论'}："
@@ -447,7 +468,11 @@ class RunService:
 
     async def reconcile(self, rid):
         run = await self.store.get(rid)
-        if run["status"] != "unknown" or rid in self.reconciliations:
+        if (
+            run["status"] != "unknown"
+            or rid in self.reconciliations
+            or time.monotonic() < self._reconcile_after.get(rid, 0)
+        ):
             return run
         self.supported()
 
@@ -475,6 +500,7 @@ class RunService:
                         ExecutionOutcome("unknown", "remote_unknown", "核实失败；远端结果仍未知"),
                     )
             finally:
+                self._reconcile_after[rid] = time.monotonic() + RECONCILE_MIN_INTERVAL_SECONDS
                 self.reconciliations.pop(rid, None)
 
         self.reconciliations[rid] = asyncio.create_task(observe())
@@ -503,4 +529,5 @@ class RunService:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
         finally:
+            self._reconcile_after.clear()
             await self.store.close()
