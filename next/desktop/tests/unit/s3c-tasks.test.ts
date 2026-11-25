@@ -227,7 +227,6 @@ describe('S3-C 运行停止、取消确认与副作用说明', () => {
     summary: 'Running build',
     task_snapshot: {
       ...fakeTask,
-      revision: 1,
       targets: [
         {
           name: '目标1',
